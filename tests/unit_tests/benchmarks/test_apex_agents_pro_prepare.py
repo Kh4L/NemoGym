@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 import nemo_gym.cli.main as cli_main
 from benchmarks.apex_agents_pro import prepare
@@ -146,12 +146,14 @@ def test_prepare_and_load_harbor_preset(
         assert 'ENTRYPOINT ["/usr/bin/env", "-u", "FAKETIME_TIMESTAMP_FILE", "/app/start.sh"]' in image
 
     preset = harbor_benchmark(asset_config_path("benchmark", f"apex_agents_pro/harbor_{backend}"))
+    assert preset is not None
     assert preset.target == f"benchmarks/apex_agents_pro/data/{backend}/apex_agents_pro"
     _, tokens = build_run(prepared, preset.agent, sandbox=backend, overrides=[], benchmark_run=True)
     paths = json.loads(tokens[0].split("=", 1)[1])
     parser = GlobalConfigDictParser()
     _, configs = parser.load_extra_config_paths(paths)
     config = OmegaConf.merge(*configs)
+    assert isinstance(config, DictConfig)
     parser._recursively_swap_keys(config)
     assert config.num_repeats == 4
     policy = config.policy_model.responses_api_models.vllm_model
@@ -177,12 +179,23 @@ def test_prepare_and_load_harbor_preset(
     assert (env["REWARDKIT_JUDGE"], env["APEX_JUDGE_BASE_URL"]) == ("openai/test", "https://judge.invalid/v1")
 
 
-@pytest.mark.parametrize("backend", ["docker", "opensandbox"])
+@pytest.mark.parametrize(("backend", "model"), [("docker", None), ("opensandbox", "served-super-4")])
 @pytest.mark.parametrize(
-    ("suffix", "agent"), [("", "opencode_agent"), ("_stirrup", "stirrup_agent")], ids=["opencode", "stirrup"]
+    ("suffix", "agent"),
+    [
+        pytest.param("", "opencode_agent", id="opencode"),
+        pytest.param("_stirrup", "stirrup_agent", id="stirrup"),
+        pytest.param("_react_toolbelt", "react_toolbelt_agent", id="react_toolbelt"),
+    ],
 )
 def test_harbor_cli_expands_preset(
-    release: Path, tmp_path: Path, backend: str, suffix: str, agent: str, monkeypatch: pytest.MonkeyPatch
+    release: Path,
+    tmp_path: Path,
+    backend: str,
+    model: str | None,
+    suffix: str,
+    agent: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Use the shipped presets with the same relative paths, but isolate all inputs, builds and run outputs.
     monkeypatch.chdir(tmp_path)
@@ -214,6 +227,7 @@ def test_harbor_cli_expands_preset(
             backend,
             "--model-url",
             "http://policy.invalid/v1",
+            *(["--model", model] if model else []),
             "--output",
             "results/pro/rollouts.jsonl",
             "++default_host=192.0.2.20",
@@ -238,7 +252,7 @@ def test_harbor_cli_expands_preset(
     assert server.agent_server.name == name
     assert server.sandbox_provider == "sandbox"
     assert server.sandbox_ready_timeout_s == 7200
-    assert server.harness_setup_allowance_s == 900
+    assert server.harness_setup_allowance_s == (1800 if agent == "react_toolbelt_agent" else 900)
     assert server.default_episode_timeout_seconds == 45000
     assert server.secrets == {
         "REWARDKIT_JUDGE": "openai/test",
@@ -250,7 +264,11 @@ def test_harbor_cli_expands_preset(
 
     assert config.use_absolute_ip
     policy = config.policy_model.responses_api_models.vllm_model
-    assert (policy.base_url, policy.model, policy.api_key) == ("http://policy.invalid/v1", "super-4", "policy-key")
+    assert (policy.base_url, policy.model, policy.api_key) == (
+        "http://policy.invalid/v1",
+        model or "super-4",
+        "policy-key",
+    )
     assert policy.sampling_overrides == {"temperature": 1.0, "top_p": 0.95}
     assert config.builds.platform == "linux/amd64"
     assert any(command[1] == "push" for command in tool.calls) == (backend == "opensandbox")
@@ -265,8 +283,22 @@ def test_harbor_cli_expands_preset(
     assert list(config[name].responses_api_agents) == [agent]
     harness = config[name].responses_api_agents[agent]
     assert harness.model_server.name == "policy_model"
-    assert "/filesystem" in harness.system_prompt
-    if agent == "stirrup_agent":
+    if agent == "react_toolbelt_agent":
+        # The pinned Harbor adapter supplies the leaderboard prompt.
+        assert harness.get("system_prompt") is None
+        assert harness.model_name == policy.model
+        assert harness.concurrency == 4
+        assert harness.sandbox_install_timeout_seconds == server.harness_setup_allowance_s
+        assert harness.max_steps == 1000 and harness.wall_clock_timeout_sec == 21600
+        assert harness.context_window_tokens == 262144
+        assert harness.orchestrator_extra_args == {
+            "max_tokens": 131072,
+            "reasoning_effort": "high",
+            "temperature": 1.0,
+            "top_p": 0.95,
+        }
+    elif agent == "stirrup_agent":
+        assert "/filesystem" in harness.system_prompt
         assert harness.context_window_tokens == 262144
         assert harness.max_completion_tokens_cap == 131072
         assert harness.agent_max_turns == 1000 and harness.sandbox_runner_timeout_seconds == 21600
@@ -278,6 +310,7 @@ def test_harbor_cli_expands_preset(
         assert "final answer in reason" in harness.system_prompt
         assert not harness.code_exec and not harness.view_image
     else:
+        assert "/filesystem" in harness.system_prompt
         assert harness.context_window == 262144 and harness.max_output_tokens == 131072
         assert harness.opencode_config.agent.build.steps == 1000 and harness.timeout == 21600
 
