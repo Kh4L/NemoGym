@@ -14,7 +14,7 @@
 """Stirrup agent that runs each episode inside the task sandbox it borrows from the environment, or one it starts.
 
 The agent server installs Stirrup in the sandbox, stages ``sandbox_runner.py`` and runs it under Gym's process
-supervisor. Shell commands run in the sandbox; task tools are the resources server's routes, reached over HTTP.
+supervisor. The runner reaches the episode's direct HTTP and MCP tools from inside the sandbox.
 """
 
 import asyncio
@@ -24,6 +24,7 @@ from typing import Any, ClassVar, Dict, List, Mapping, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
+from openai.types.responses import ResponseError
 from pydantic import ConfigDict, Field, ValidationError, model_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
@@ -70,6 +71,7 @@ from nemo_gym.trajectory import (
     ContextCompactionObservation,
     ModelCallRef,
     ObservationGap,
+    SandboxObservation,
     ToolCallObservation,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -116,10 +118,11 @@ def _observations(output: Optional[dict[str, Any]], model_server: ModelServerRef
     it and the rest is kept.
     """
     raw = (output or {}).get("observations")
-    if not isinstance(raw, dict):
+    if output is None or not isinstance(raw, dict):
         gap = ObservationGap(code="observation_capture_failed", detail="the runner reported no observations")
         return AgentObservationBundle(source="stirrup", gaps=[gap])
-    records, gaps = [], []
+    records: list[AgentInvocation | ToolCallObservation | ContextCompactionObservation | SandboxObservation] = []
+    gaps = [ObservationGap(code="mcp_server_skipped", detail=server) for server in raw.get("skipped_mcp_servers", [])]
 
     def failed(part: str, error: Exception) -> None:
         detail = f"{part}: {type(error).__name__}"
@@ -206,6 +209,10 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
     agent_max_turns: int = Field(default=250, description="Maximum turns for the Stirrup agent")
     concurrency: int = Field(default=32, description="Maximum concurrent runs")
     temperature: float = Field(default=0.6, description="Sampling temperature for the agent model")
+    system_prompt: str | None = Field(
+        default=None,
+        description="Additional instructions after Stirrup's base prompt and before request instructions.",
+    )
 
     completion_token_buffer: int = Field(
         default=1000,
@@ -302,6 +309,14 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         default=None,
         description="Request tools that end the episode when they succeed. None uses Stirrup's own finish tool.",
     )
+    finish_reason_as_answer: bool = Field(
+        default=False,
+        description="Use the built-in finish tool's accepted reason as the last assistant message for verification.",
+    )
+    mcp_tools: bool = Field(
+        default=False,
+        description="Discover and call the session's streamable HTTP MCP tools from inside the sandbox.",
+    )
     code_exec: bool = Field(
         default=True,
         description="Give the model the code_exec shell tool. Off for tasks whose only tools are the request's.",
@@ -331,7 +346,9 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
     session_close_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
-    def _validate_model_sidecar(self) -> "StirrupAgentWrapperConfig":
+    def _validate_config(self) -> "StirrupAgentWrapperConfig":
+        if self.finish_reason_as_answer and self.finish_tool_names:
+            raise ValueError("finish_reason_as_answer requires Stirrup's built-in finish tool")
         if self.model_sidecar is not None and self.model_server.name != "policy_model":
             raise ValueError("model_sidecar requires the policy_model vLLM model server")
         if self.model_sidecar is not None and (
@@ -346,17 +363,14 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
     config: StirrupAgentWrapperConfig
     # The runner runs inside the sandbox and calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
-    sem: Semaphore = None
+    sem: Semaphore = Field(default_factory=lambda data: Semaphore(data["config"].concurrency))
     model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    def model_post_init(self, __context: Any) -> None:
-        self.sem = Semaphore(self.config.concurrency)
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> StirrupSessionState:
         owns_sandbox = body.sandbox_access is None
         if self.config.model_sidecar is not None and self._token_id_capture_configured():
             raise AgentSeedRejectedError("Stirrup model_sidecar cannot export training-token capture")
-        if owns_sandbox:
+        if body.sandbox_access is None:
             if self.config.sandbox_provider is None:
                 raise HTTPException(422, "Stirrup requires sandbox_access or a configured sandbox_provider")
             provider_ref = self.config.sandbox_provider
@@ -368,9 +382,13 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             provider_ref = connection.provider_config_ref
             workdir = body.sandbox_access.workdir
         accesses = self.effective_tool_accesses(body)
-        unsupported = [access.name for access in accesses if isinstance(access, MCPToolAccess) and access.required]
-        if unsupported:
-            raise HTTPException(422, f"Stirrup does not support required MCP tool access: {', '.join(unsupported)}")
+        mcp_accesses = [access for access in accesses if isinstance(access, MCPToolAccess)]
+        if not self.config.mcp_tools:
+            if required := [access.name for access in mcp_accesses if access.required]:
+                raise AgentSeedRejectedError(
+                    f"Stirrup does not support required MCP tool access: {', '.join(required)}. Set mcp_tools: true"
+                )
+            mcp_accesses = []
         direct_accesses = [access for access in accesses if isinstance(access, DirectHTTPToolAccess)]
         if len(direct_accesses) > 1:
             raise HTTPException(422, "Stirrup supports at most one direct HTTP tool access")
@@ -412,6 +430,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 harness="Stirrup",
             ),
             tool_access=tool_access,
+            mcp_accesses=mcp_accesses,
             resources_cookies=dict(tool_access.cookies) if tool_access else {},
         )
         try:
@@ -486,9 +505,14 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             model_base_url = state.session.model_sidecar.local_url(model_base_url)
         payload = {
             "input": params["input"],
-            "instructions": params["instructions"],
+            "instructions": "\n\n".join(filter(None, [self.config.system_prompt, params["instructions"]])) or None,
             "tools": params["tools"],
             "finish_tool_names": self.config.finish_tool_names,
+            "finish_reason_as_answer": self.config.finish_reason_as_answer,
+            "mcp_accesses": [
+                access.model_dump(mode="json", include={"name", "required", "connection"})
+                for access in state.mcp_accesses
+            ],
             "code_exec": self.config.code_exec,
             "view_image": self.config.view_image,
             "tool_access": state.tool_access.model_dump(mode="json") if state.tool_access else None,
@@ -559,14 +583,17 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 **({"finish_accepted_unreported": "true"} if output.get("finish_accepted") else {}),
             },
             status=output["observations"]["status"],
-            error={"code": "server_error", "message": output["model_error"]} if output.get("model_error") else None,
+            error=ResponseError(code="server_error", message=output["model_error"])
+            if output.get("model_error")
+            else None,
             usage=usage,
         )
         # A run a rollout stop ended keeps its incomplete status (a stop once the task has ended: completed) and
         # carries the stop's marker.
         return self.report_rollout_stop(self.report_outcome(response, output), state.session)
 
-    async def responses(
+    # FastAPI injects the request carrying the session id in addition to the base agent's body.
+    async def responses(  # type: ignore[override]
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
         agent_session_id = self._agent_session_id_from_request(request)
@@ -575,6 +602,8 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         path_params = getattr(request, "path_params", None)
         rollout_id = path_params.get("rollout_id") if isinstance(path_params, Mapping) else None
         state = self._require_agent_session(agent_session_id)
+        if not isinstance(state, StirrupSessionState):
+            raise TypeError("Expected Stirrup session state")
         if state.request.episode_id.capture_key != rollout_id:
             raise AgentSessionConflictError("Agent-session episode_id does not match the rollout route")
         if state.task is None:

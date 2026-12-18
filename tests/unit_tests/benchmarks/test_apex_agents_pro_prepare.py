@@ -7,6 +7,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 from functools import partial
 from pathlib import Path
 
@@ -14,9 +15,11 @@ import pytest
 import yaml
 from omegaconf import OmegaConf
 
+import nemo_gym.cli.main as cli_main
 from benchmarks.apex_agents_pro import prepare
 from environment_servers.harbor.session import resolve_env_templates
-from nemo_gym.config.global_config import GlobalConfigDictParser
+from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME
+from nemo_gym.config.global_config import GlobalConfigDictParser, get_global_config_dict
 from nemo_gym.data.tasks.harbor import prepare_builds
 from nemo_gym.data.tasks.harbor.build_options import BuildOptions
 from nemo_gym.data.tasks.harbor.build_tools import ImageBuilder
@@ -24,7 +27,7 @@ from nemo_gym.data.tasks.harbor.digest import content_hash
 from nemo_gym.data.tasks.harbor.materialize import agent_instance, environment_server_instance
 from nemo_gym.data.tasks.harbor.prepare import build_run, harbor_benchmark, prepare_target
 from nemo_gym.environment.assets import asset_config_path
-from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import FakeTool
+from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import REPO, FakeTool
 
 
 @pytest.fixture
@@ -172,6 +175,111 @@ def test_prepare_and_load_harbor_preset(
     config.judge_model_name, config.judge_base_url = "openai/test", "https://judge.invalid/v1"
     env = resolve_env_templates(task.config.verifier.env, secrets)
     assert (env["REWARDKIT_JUDGE"], env["APEX_JUDGE_BASE_URL"]) == ("openai/test", "https://judge.invalid/v1")
+
+
+@pytest.mark.parametrize("backend", ["docker", "opensandbox"])
+@pytest.mark.parametrize(
+    ("suffix", "agent"), [("", "opencode_agent"), ("_stirrup", "stirrup_agent")], ids=["opencode", "stirrup"]
+)
+def test_harbor_cli_expands_preset(
+    release: Path, tmp_path: Path, backend: str, suffix: str, agent: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Use the shipped presets with the same relative paths, but isolate all inputs, builds and run outputs.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "env.yaml").write_text("{}")
+    for key in (NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, "NEMO_GYM_CONFIG_DICT", "NEMO_GYM_CONFIG_DICT_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("APEX_JUDGE_API_KEY", "private-judge-key")
+    monkeypatch.setenv("POLICY_API_KEY", "policy-key")
+    monkeypatch.delenv("NEMO_GYM_BUILD_REPOSITORY", raising=False)
+    if backend == "opensandbox":
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "sandbox-key")
+        monkeypatch.setenv("APEX_SHARED_STORAGE", "/shared/apex")
+        monkeypatch.setenv("NEMO_GYM_BUILD_REPOSITORY", REPO)
+    prepare.prepare(release, backend=backend, output=tmp_path / "benchmarks/apex_agents_pro/data")
+    tool = FakeTool("docker")
+    monkeypatch.setattr(prepare_builds, "ImageBuilder", partial(ImageBuilder, run=tool))
+    calls = []
+    monkeypatch.setattr(cli_main, "dispatch", lambda target, overrides: calls.append((target, overrides)))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gym",
+            "eval",
+            "run",
+            "--benchmark",
+            f"apex_agents_pro/harbor_{backend}{suffix}",
+            "--sandbox",
+            backend,
+            "--model-url",
+            "http://policy.invalid/v1",
+            "--output",
+            "results/pro/rollouts.jsonl",
+            "++default_host=192.0.2.20",
+            "++judge_model_name=openai/test",
+            "++judge_base_url=https://judge.invalid/v1",
+            "++judge_reasoning_effort=medium",
+        ],
+    )
+    cli_main.main()
+    ((target, overrides),) = calls
+    assert target == "nemo_gym.cli.eval:e2e_rollout_collection"
+    summary = json.loads(Path("results/pro/rollouts_run_summary.json").read_text())
+    assert summary["agent"] == {"instance": agent, "implementation": agent}
+    assert [(row["task_id"], row["rollout_index"]) for row in summary["tasks"]] == [("task-1", i) for i in range(4)]
+    assert all(float(row["input"]["metadata"]["agent_timeout_sec"]) == 21600 for row in summary["tasks"])
+
+    config = get_global_config_dict()
+    name = agent_instance(prepare.TASKSET)
+    instances = GlobalConfigDictParser().filter_for_server_instance_configs(config)
+    assert [instance.name for instance in instances if instance.SERVER_TYPE == "responses_api_agents"] == [name]
+    server = config[environment_server_instance(prepare.TASKSET)].environment_servers.harbor
+    assert server.agent_server.name == name
+    assert server.sandbox_provider == "sandbox"
+    assert server.sandbox_ready_timeout_s == 7200
+    assert server.harness_setup_allowance_s == 900
+    assert server.default_episode_timeout_seconds == 45000
+    assert server.secrets == {
+        "REWARDKIT_JUDGE": "openai/test",
+        "REWARDKIT_REASONING_EFFORT": "medium",
+        "APEX_JUDGE_BASE_URL": "https://judge.invalid/v1",
+    }
+    assert "private-judge-key" not in OmegaConf.to_yaml(config, resolve=True)
+    assert "private-judge-key" not in str(overrides)
+
+    assert config.use_absolute_ip
+    policy = config.policy_model.responses_api_models.vllm_model
+    assert (policy.base_url, policy.model, policy.api_key) == ("http://policy.invalid/v1", "super-4", "policy-key")
+    assert policy.sampling_overrides == {"temperature": 1.0, "top_p": 0.95}
+    assert config.builds.platform == "linux/amd64"
+    assert any(command[1] == "push" for command in tool.calls) == (backend == "opensandbox")
+    if backend == "opensandbox":
+        provider = config.sandbox.opensandbox
+        assert provider.networking.enabled and provider.networking.loopback_forwarding
+        assert provider.shared_storage.host_path == "/shared/apex"
+        assert provider.operations.background_exec
+    else:
+        assert config.absolute_ip_route_fallback and "docker" in config.sandbox
+
+    assert list(config[name].responses_api_agents) == [agent]
+    harness = config[name].responses_api_agents[agent]
+    assert harness.model_server.name == "policy_model"
+    assert "/filesystem" in harness.system_prompt
+    if agent == "stirrup_agent":
+        assert harness.context_window_tokens == 262144
+        assert harness.max_completion_tokens_cap == 131072
+        assert harness.agent_max_turns == 1000 and harness.sandbox_runner_timeout_seconds == 21600
+        assert harness.sandbox_install_timeout_seconds <= server.harness_setup_allowance_s
+        assert (harness.temperature, harness.top_p) == (1.0, 0.95)
+        assert harness.context_summarization_cutoff == 0.7
+        assert harness.enable_thinking and harness.truncation_recovery and harness.context_overflow_recovery
+        assert harness.mcp_tools and harness.finish_reason_as_answer
+        assert "final answer in reason" in harness.system_prompt
+        assert not harness.code_exec and not harness.view_image
+    else:
+        assert harness.context_window == 262144 and harness.max_output_tokens == 131072
+        assert harness.opencode_config.agent.build.steps == 1000 and harness.timeout == 21600
 
 
 @pytest.mark.parametrize("problem", ["manifest", "folder", "asset"])

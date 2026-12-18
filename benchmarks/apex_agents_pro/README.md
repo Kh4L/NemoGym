@@ -2,16 +2,30 @@
 
 [Mercor's public split](https://huggingface.co/datasets/mercor/apex-agents-pro/tree/bf0de4575ba21dd0e51eeac45e23d194b9fc9012)
 has 100 Harbor tasks in 10 domains, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-Gym runs the original instructions, MCP apps, artifact collection and RewardKit 0.2.3 grader.
-The presets use **OpenCode 1.19.6** through Gym's Harbor environment server. Mercor used
-Archipelago ReAct Toolbelt with dynamic tool selection, a different prompt and `final_answer`.
-These runs do not reproduce its leaderboard harness. The release contains no oracle solutions.
+Gym's Harbor environment server runs the original instructions, MCP apps, artifact collection
+and RewardKit 0.2.3 grader. The release contains no oracle solutions.
+
+| Agent | Docker smoke | OpenSandbox evaluation |
+| --- | --- | --- |
+| OpenCode 1.19.6 | `apex_agents_pro/harbor_docker` | `apex_agents_pro/harbor_opensandbox` |
+| Stirrup 0.1.12 | `apex_agents_pro/harbor_docker_stirrup` | `apex_agents_pro/harbor_opensandbox_stirrup` |
+
+**Leaderboard parity** requires a separate agent adapter. Mercor publishes its
+[Harbor adapter](https://huggingface.co/datasets/mercor/apex-agents-pro/tree/bf0de4575ba21dd0e51eeac45e23d194b9fc9012/agents/react_toolbelt_harbor)
+and the pinned [Archipelago ReAct Toolbelt implementation](https://github.com/Mercor-Intelligence/archipelago/tree/888cfeef61d2b2244e9db2abd33d4241aa155c85/agents/runner/agents/react_toolbelt_agent).
+Harbor loads `react_toolbelt_harbor.agent:ReactToolbeltAgent` via `--agent-import-path`.
+Gym's deprecated Harbor agents own an entire Harbor job through `/run`.
+Gym's Harbor environment server needs an agent session that borrows the task sandbox, consumes MCP
+grants, routes calls through Gym's model server and returns usage and a transcript for ATIF.
+OpenCode and Stirrup use different tool selection and context management from Mercor's dynamic
+Toolbelt, ReSum and `final_answer`. Scores are not directly comparable to the leaderboard.
 
 ## Setup
 
 Run from the repository root with uv 0.13.4+, Git LFS, Docker Compose v2 and BuildKit. Use an isolated builder
 with PID namespaces. The apps seed script stops processes during the image build. Never run it on the host.
-Allow access to GitHub and npm for OpenCode setup on the driver and in the task sandbox.
+OpenCode setup needs GitHub and npm access on the driver and in the task sandbox. For Stirrup,
+the driver builds a cached Python runtime from GitHub and PyPI and uploads it to the task sandbox.
 
 ```bash
 uv sync --frozen --extra dev --extra sandbox
@@ -22,10 +36,17 @@ export APEX_JUDGE_API_KEY="${OPENROUTER_API_KEY:?set the judge key}"
 Serve Super 4 with `--max-model-len 262144`, tool calling and reasoning parsing enabled.
 The presets include Gym's vLLM model server. Set `POLICY_API_KEY` if required and use
 `--model <served-name>` if the endpoint uses a name other than `super-4`. The model server pins
-temperature 1.0 and top-p 0.95. OpenCode gets 131,072 output tokens per call, 1,000 steps and
-21,600 seconds per task (Mercor's 2× agent timeout). Task-specific verifier limits are unchanged.
-For a vision-enabled policy, append `++policy_image_input=true` so OpenCode forwards tool images
-such as PDF pages. The default assumes a text-only policy.
+temperature 1.0 and top-p 0.95. Both presets default to four repeats, up to 131,072 output
+tokens per call, 1,000 steps and 21,600 seconds per task. Task-specific verifier limits are unchanged.
+Check the endpoint's tool limit. The 18 tasks with eight or nine MCP servers can expose hundreds
+of tools. For a vision-enabled policy, append `++policy_image_input=true` to an OpenCode run.
+
+Stirrup uses the task's filesystem, code execution and app tools over MCP. Its own shell and
+image viewer are disabled. It exposes all discovered tools and writes the accepted `finish.reason`
+as the final assistant text for the verifier's ATIF reader. It keeps APEX v1.0's 70% context
+compaction and truncation recovery. It enables thinking and recovers from context overflow.
+These history rewrites are unsuitable for training token capture.
+The v1.0 `apex_agent` used its own sandbox, HTTP tools and a different turn and token budget.
 
 Preparation fetches revision `bf0de4575ba21dd0e51eeac45e23d194b9fc9012` once, checks the pinned
 SHA-256 of `dataset.toml` and each published task digest, then writes `apex_agents_pro.jsonl`,
@@ -42,6 +63,11 @@ state, so use it for smoke tests only. The verifier still runs separately.
 ```bash
 unset NEMO_GYM_BUILD_REPOSITORY
 uv run --no-sync python benchmarks/apex_agents_pro/prepare.py --backend docker
+uv run --no-sync gym eval run --benchmark apex_agents_pro/harbor_docker_stirrup --sandbox docker \
+  --model-url "$POLICY_URL" --only-tasks task-02d66704dd184c7a9068c53616102f1c \
+  --num-repeats 1 --concurrency 1 --output results/apex-pro-stirrup-smoke/rollouts.jsonl
+uv run --no-sync python benchmarks/apex_agents_pro/score.py results/apex-pro-stirrup-smoke/rollouts.jsonl --tasks 1 --repeats 1
+
 uv run --no-sync gym eval run --benchmark apex_agents_pro/harbor_docker --sandbox docker \
   --model-url "$POLICY_URL" --only-tasks task-02d66704dd184c7a9068c53616102f1c \
   --num-repeats 1 --concurrency 1 --output results/apex-pro-smoke/rollouts.jsonl
@@ -64,6 +90,10 @@ Gym's Singularity path cannot run these Compose groups.
 : "${OPENSANDBOX_DOMAIN:?}" "${OPENSANDBOX_API_KEY:?}"
 : "${APEX_SHARED_STORAGE:?absolute shared host path}" "${NEMO_GYM_BUILD_REPOSITORY:?writable registry prefix}"
 uv run --no-sync python benchmarks/apex_agents_pro/prepare.py --backend opensandbox
+uv run --no-sync gym eval run --benchmark apex_agents_pro/harbor_opensandbox_stirrup --sandbox opensandbox \
+  --model-url "$POLICY_URL" --concurrency 4 --output results/apex-pro-stirrup/rollouts.jsonl
+uv run --no-sync python benchmarks/apex_agents_pro/score.py results/apex-pro-stirrup/rollouts.jsonl
+
 uv run --no-sync gym eval run --benchmark apex_agents_pro/harbor_opensandbox --sandbox opensandbox \
   --model-url "$POLICY_URL" --concurrency 4 --output results/apex-pro/rollouts.jsonl
 uv run --no-sync python benchmarks/apex_agents_pro/score.py results/apex-pro/rollouts.jsonl
