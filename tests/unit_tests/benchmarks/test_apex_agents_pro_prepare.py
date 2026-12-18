@@ -1,0 +1,205 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise preparation and the Gym Harbor loader without a network, Docker daemon or model."""
+
+import hashlib
+import json
+import shutil
+import subprocess
+from functools import partial
+from pathlib import Path
+
+import pytest
+import yaml
+from omegaconf import OmegaConf
+
+from benchmarks.apex_agents_pro import prepare
+from environment_servers.harbor.session import resolve_env_templates
+from nemo_gym.config.global_config import GlobalConfigDictParser
+from nemo_gym.data.tasks.harbor import prepare_builds
+from nemo_gym.data.tasks.harbor.build_options import BuildOptions
+from nemo_gym.data.tasks.harbor.build_tools import ImageBuilder
+from nemo_gym.data.tasks.harbor.digest import content_hash
+from nemo_gym.data.tasks.harbor.materialize import agent_instance, environment_server_instance
+from nemo_gym.data.tasks.harbor.prepare import build_run, harbor_benchmark, prepare_target
+from nemo_gym.environment.assets import asset_config_path
+from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import FakeTool
+
+
+@pytest.fixture
+def release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    source = tmp_path / "source"
+    task = source / "task-1"
+    (task / "tests/bin").mkdir(parents=True)
+    (task / "environment/apps").mkdir(parents=True)
+    (task / "environment/filesystem").mkdir()
+    (task / "environment/filesystem/report.csv").write_text("amount\n12\n")
+    (task / "environment/Dockerfile").write_text(
+        "FROM debian:trixie-slim\nCOPY filesystem /filesystem\nENV FAKETIME_TIMESTAMP_FILE=/run/apps/task_clock\n"
+    )
+    (task / "environment/apps/Dockerfile").write_text('FROM debian:trixie-slim\nCMD ["/app/start.sh"]\n')
+    (task / "environment/docker-compose.yaml").write_text(
+        """services:
+  main:
+    volumes: [workspace:/filesystem]
+  apps:
+    network_mode: service:main
+    build: {context: ., dockerfile: apps/Dockerfile}
+    volumes: [workspace:/filesystem]
+volumes: {workspace: {}}
+"""
+    )
+    (task / "instruction.md").write_text("Prepare the report.\n")
+    (task / "tests/Dockerfile").write_text("FROM python:3.12-slim\nCOPY . /tests\n")
+    (task / "tests/test.sh").write_text("exit 0\n")
+    (task / "task.toml").write_text(
+        """
+schema_version = "1.4"
+artifacts = ["/filesystem", {source = "/var/lib/studio/final", service = "apps"}]
+[task]
+name = "mercor/task-1"
+[agent]
+timeout_sec = 10800.0
+[environment]
+cpus = 4
+memory_mb = 24000
+[[environment.mcp_servers]]
+name = "mail"
+transport = "streamable-http"
+url = "http://localhost:5003/mcp"
+[verifier]
+environment_mode = "separate"
+timeout_sec = 1800.0
+[verifier.env]
+OPENROUTER_API_KEY = "${OPENROUTER_API_KEY:-}"
+ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY:-}"
+REWARDKIT_JUDGE = "${REWARDKIT_JUDGE:-openrouter/deepseek/deepseek-v4.1-flash}"
+REWARDKIT_REASONING_EFFORT = "${REWARDKIT_REASONING_EFFORT:-low}"
+[[verifier.collect]]
+command = "/app/capture.sh final"
+service = "apps"
+[verifier.environment]
+build_timeout_sec = 900.0
+"""
+    )
+    manifest = source / "dataset.toml"
+    manifest.write_text(f'[[tasks]]\nname = "mercor/task-1"\ndigest = "sha256:{content_hash(task)}"\n')
+    monkeypatch.setattr(prepare, "MANIFEST_SHA256", hashlib.sha256(manifest.read_bytes()).hexdigest())
+    monkeypatch.setattr(prepare, "TASK_COUNT", 1)
+    return source
+
+
+@pytest.mark.parametrize("backend", ["opensandbox", "docker"])
+def test_prepare_and_load_harbor_preset(
+    release: Path, tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("APEX_JUDGE_API_KEY", "test-credential")
+    rows = prepare.prepare(release, backend=backend, output=tmp_path / "data")
+    root = rows.parent / "apex_agents_pro"
+    row = json.loads(rows.read_text())
+    assert row["task_input"]["responses_create_params"]["input"] == [
+        {"role": "user", "content": "Prepare the report.\n"}
+    ]
+    assert "test-credential" not in rows.read_text()
+    source = json.loads((rows.parent / "source.json").read_text())
+    assert source["tasks"]["task-1"] == f"sha256:{content_hash(release / 'task-1')}"
+    assert source["revision"] == prepare.REVISION
+    assert (root / "task-1/tests/mercor.sh").read_text() == "exit 0\n"
+    assert (root / "task-1/tests/bin/apex_score.py").read_bytes() == (prepare.BENCHMARK / "score.py").read_bytes()
+
+    # Only the image builder is simulated. Let Gym plan the builds, check the
+    # Compose document, load both sandbox images and materialize its own rows.
+    monkeypatch.setattr(prepare_builds, "ImageBuilder", partial(ImageBuilder, run=FakeTool("docker")))
+    prepared = prepare_target(
+        str(root),
+        output_root=tmp_path / "out",
+        sandbox_provider=backend,
+        shared_storage=backend == "opensandbox",
+        build=BuildOptions(tool="docker"),
+    )
+    assert not prepared.skipped
+    (task,) = prepared.tasks
+    assert task.verifier_image and task.image != task.verifier_image
+    assert task.config.agent.timeout_sec == 21600
+    assert task.config.verifier.timeout_sec == 1800
+    assert task.config.verifier.environment_mode == "separate"
+    assert not task.config.environment.env
+    actual = json.loads(prepared.rows_path.read_text())
+    assert actual["task_input"]["task_data"].pop("_ng_dataset_digest")
+    assert actual == row
+    service = "apps" if backend == "opensandbox" else "main"
+    assert task.config.verifier.collect[0].service == task.config.artifacts[1].service == service
+    if backend == "opensandbox":
+        services = yaml.safe_load((task.path / "environment/docker-compose.yaml").read_text())["services"]
+        assert services["main"]["network_mode"] == "service:apps"
+        assert services["apps"]["expose"] == ["5003"]
+        assert services["apps"]["mem_limit"] == "24000m"
+        assert "network_mode" not in services["apps"]
+    else:
+        assert not task.needs_compose
+        image = (task.path / "environment/Dockerfile").read_text()
+        assert "COPY --from=workspace /filesystem/ /filesystem/" in image
+        assert 'ENTRYPOINT ["/usr/bin/env", "-u", "FAKETIME_TIMESTAMP_FILE", "/app/start.sh"]' in image
+
+    preset = harbor_benchmark(asset_config_path("benchmark", f"apex_agents_pro/harbor_{backend}"))
+    assert preset.target == f"benchmarks/apex_agents_pro/data/{backend}/apex_agents_pro"
+    _, tokens = build_run(prepared, preset.agent, sandbox=backend, overrides=[], benchmark_run=True)
+    paths = json.loads(tokens[0].split("=", 1)[1])
+    parser = GlobalConfigDictParser()
+    _, configs = parser.load_extra_config_paths(paths)
+    config = OmegaConf.merge(*configs)
+    parser._recursively_swap_keys(config)
+    assert config.num_repeats == 4
+    policy = config.policy_model.responses_api_models.vllm_model
+    assert policy.sampling_overrides == {"temperature": 1.0, "top_p": 0.95}
+    assert policy.propagate_context_overflow_errors and policy.refit_output_budget_to_prompt
+    harness = config[agent_instance(prepared.taskset)].responses_api_agents.opencode_agent
+    assert harness.context_window == 262144
+    assert harness.max_output_tokens == 131072
+    assert harness.mcp_tool_timeout_seconds > 300
+    assert harness.exclude_compaction_summaries
+    assert harness.image_input is False
+    config.policy_image_input = True
+    assert harness.image_input is True
+    assert harness.opencode_config.agent.build.steps == 1000
+    secrets = config[environment_server_instance(prepared.taskset)].environment_servers.harbor.secrets
+    assert "APEX_JUDGE_API_KEY" not in secrets
+    env = resolve_env_templates(task.config.verifier.env, secrets)
+    assert env["APEX_JUDGE_API_KEY"] == "test-credential"
+    assert env["REWARDKIT_JUDGE"] == "openrouter/deepseek/deepseek-v4.1-flash"
+    assert env["REWARDKIT_REASONING_EFFORT"] == "low"
+    config.judge_model_name, config.judge_base_url = "openai/test", "https://judge.invalid/v1"
+    env = resolve_env_templates(task.config.verifier.env, secrets)
+    assert (env["REWARDKIT_JUDGE"], env["APEX_JUDGE_BASE_URL"]) == ("openai/test", "https://judge.invalid/v1")
+
+
+@pytest.mark.parametrize("problem", ["manifest", "folder", "asset"])
+def test_rejects_wrong_release_without_publishing(release: Path, tmp_path: Path, problem: str) -> None:
+    if problem == "manifest":
+        (release / "dataset.toml").write_text("")
+    elif problem == "folder":
+        (release / "task-2").mkdir()
+    else:
+        (release / "task-1/environment/filesystem/report.csv").write_text("bad LFS pointer")
+    with pytest.raises(ValueError, match="dataset.toml|published task folders|task-1 does not match"):
+        prepare.prepare(release, backend="docker", output=tmp_path / "out")
+    assert not (tmp_path / "out/docker").exists()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("provider", ["openai", "openrouter"])
+def test_judge_failure_removes_stale_rewards_and_exits_ungraded(tmp_path: Path, provider: str) -> None:
+    wrapper = (prepare.BENCHMARK / "test.sh").read_text().replace("/tests/", "./").replace("/logs/verifier/", "./")
+    (tmp_path / "mercor.sh").write_text(
+        f'echo "${provider.upper()}_API_BASE ${provider.upper()}_API_KEY" > received\n'
+        "echo 0.9 > reward.json\necho 0.9 > reward.txt\nexit 1\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", wrapper],
+        cwd=tmp_path,
+        env={"REWARDKIT_JUDGE": f"{provider}/test", "APEX_JUDGE_BASE_URL": "test-url", "APEX_JUDGE_API_KEY": "key"},
+    )
+    assert (tmp_path / "received").read_text() == "test-url key\n"
+    assert result.returncode == 75
+    assert not list(tmp_path.glob("reward.*"))
