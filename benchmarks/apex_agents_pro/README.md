@@ -106,6 +106,8 @@ and a route back to Gym's model server. If the driver hostname does not resolve 
 address, append `++default_host="$GYM_HOST_IP"` with that address. The agent reaches the apps
 container's MCP ports through loopback forwarding. Both containers mount the workspace and readiness volumes.
 Budget 4 CPUs and 24,000 MiB **each**. The separate verifier needs outbound judge access.
+Compose gives the shared-volume helper an extra hour for cleanup beyond the longest
+service lifetime or the startup timeout, whichever is longer. The policy still has six hours.
 The presets target Linux AMD64. The base manifests include ARM64, but task dependencies still
 need an ARM64 build check. AGA's policy GPU and sandbox workers may have different architectures.
 Gym's Singularity path cannot run these Compose groups.
@@ -135,11 +137,24 @@ For a compatible custom endpoint, set `APEX_JUDGE_API_KEY` to its own key and ap
 `++judge_model_name=openai/<model> ++judge_base_url=https://host/v1 ++judge_reasoning_effort=low`
 to the run command. Only the verifier receives that key.
 
-Each run scores the fraction of binary criteria met, including automatic failures in the denominator.
-Any missed criterion tagged `studio_severity_level = "Critical"` zeros that run. The release has
-3,087 criteria, 215 explicitly critical. Untagged criteria, including Python database checks,
-are counted without a critical flag. Mercor's weighted reward with penalties for failed core
-criteria is a different metric, preserved as `verifier_rewards.upstream_reward`.
+Gym takes each task's critical criteria from `tests/inputs/banding.json` under `core`.
+The pinned release has 3,087 criteria across 100 tasks. Each task has one to three core
+criteria, 220 in total, including 17 Python database checks. TOML severity labels do not
+determine which criteria are critical.
+
+The verifier records three metrics under `verifier_rewards`.
+
+- **`rubric_score`** is the fraction of binary criteria met, including automatic failures in
+  the denominator. Missing any core criterion zeros the run. With all core criteria met,
+  passing 20 of 23 earns 87.0%. This is Gym's `reward` and the metric aggregated by `score.py`.
+- **`weighted_rubric_score`** sums the `banding.json` shares of passed criteria. The same
+  core rule zeros this score.
+- **`upstream_reward`** preserves Mercor's original weighted reward with its caps for core misses.
+
+Missing or invalid banding data leaves the run ungraded. After upgrading from severity-based
+scoring, rerun preparation and refresh the verifier images to include the updated scorer.
+Aggregating existing JSONL reads the recorded scores. Recomputing them requires the original
+criterion verdicts and banding files.
 
 `score.py` averages the four runs of each task, then the 100 task means. Its 95% percentile
 interval resamples whole tasks with replacement (10,000 draws, seed 0). It excludes masked

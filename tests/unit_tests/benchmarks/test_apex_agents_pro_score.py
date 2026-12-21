@@ -18,6 +18,12 @@ def test_critical_miss_zeros_only_that_rollout() -> None:
     assert score.rubric_score({"a": 0}, critical=[]) == 0
 
 
+def test_twenty_of_twenty_three_criteria_met() -> None:
+    verdicts = {str(i): int(i < 20) for i in range(23)}
+    assert score.rubric_score(verdicts, critical=["0", "19"]) == pytest.approx(20 / 23)
+    assert score.rubric_score(verdicts, critical=["0", "20"]) == 0
+
+
 @pytest.mark.parametrize("criteria", [{}, {"a": 0.5}, {"a": -1}, {"a": 2}, {"a": "1"}, {"a": float("nan")}])
 def test_rejects_invalid_binary_verdicts(criteria: dict) -> None:
     with pytest.raises(ValueError, match="binary"):
@@ -42,47 +48,108 @@ def verifier(tmp_path: Path) -> tuple[Path, Path]:
         )
     (tests / "rubric/c.py").touch()
     (tests / "inputs/criteria.json").write_text(json.dumps({"criteria": {"a": [], "b": [], "c": []}}))
-    (tests / "inputs/banding.json").write_text(json.dumps({"core": ["b"]}))
+    # The TOML severity disagrees with core in both directions. The Python check has no TOML.
+    (tests / "inputs/banding.json").write_text(
+        json.dumps({"core": ["b", "c"], "shares": {"a": 0.2, "b": 0.5, "c": 0.3}})
+    )
     (logs / "reward.json").write_text(json.dumps({"reward": 0.75}))
-    (logs / "auto_failed.json").write_text(json.dumps({"b": "missing file"}))
+    (logs / "auto_failed.json").write_text(json.dumps({"a": "missing file"}))
     components = [
-        {"name": "a", "weight": 0.4, "detail": {"criteria": [{"name": "a", "value": 1.0}]}},
+        {"name": "b", "weight": 0.4, "detail": {"criteria": [{"name": "b", "value": 1.0}]}},
         {"name": "c", "weight": 0.6, "detail": {"criteria": [{"name": "judge_database_state", "value": 1.0}]}},
     ]
     (logs / "reward-details.json").write_text(json.dumps({"reward": {"kind": "group", "components": components}}))
     return tests, logs
 
 
-def test_verifier_reads_components_and_counts_automatic_failures(verifier: tuple[Path, Path]) -> None:
+def test_verifier_uses_core_and_shares_including_automatic_failures(verifier: tuple[Path, Path]) -> None:
     tests, logs = verifier
     score.write_reward(tests=tests, logs=logs)
-    assert json.loads((logs / "reward.json").read_text()) == {
+    metrics = json.loads((logs / "reward.json").read_text())
+    assert metrics == {
         "reward": 2 / 3,
         "rubric_score": 2 / 3,
+        "weighted_rubric_score": 0.8,
         "upstream_reward": 0.75,
         "criteria_met": 2,
         "criteria_total": 3,
         "critical_missed": 0,
     }
+    row = _row("task", 0, metrics["reward"]) | {"verifier_rewards": metrics}
+    assert score.aggregate([row], tasks=1, repeats=1)["rubric_score"] == 2 / 3
 
 
-@pytest.mark.parametrize("all_failed", [False, True])
-def test_verifier_scores_critical_and_no_deliverable_zeros(verifier: tuple[Path, Path], all_failed: bool) -> None:
+@pytest.mark.parametrize("missed", ["b", "c", "both"])
+def test_core_miss_zeros_both_scores_including_python_checks(verifier: tuple[Path, Path], missed: str) -> None:
     tests, logs = verifier
     path = logs / "reward-details.json"
-    if all_failed:
+    if missed == "both":
         path.unlink()
         (logs / "auto_failed.json").write_text(json.dumps(dict.fromkeys("abc", "missing file")))
         (logs / "reward.json").write_text('{"reward": 0}')
     else:
         data = json.loads(path.read_text())
-        data["reward"]["components"][0]["detail"]["criteria"][0]["value"] = 0
+        for component in data["reward"]["components"]:
+            if component["name"] == missed:
+                component["detail"]["criteria"][0]["value"] = 0
         path.write_text(json.dumps(data))
     score.write_reward(tests=tests, logs=logs)
     result = json.loads((logs / "reward.json").read_text())
-    assert result["reward"] == result["rubric_score"] == 0
-    assert result["criteria_met"] == (0 if all_failed else 1)
+    assert result["reward"] == result["rubric_score"] == result["weighted_rubric_score"] == 0
+    assert result["upstream_reward"] == (0 if missed == "both" else 0.75)
+    assert result["criteria_met"] == (0 if missed == "both" else 1)
+    assert result["critical_missed"] == (2 if missed == "both" else 1)
+
+
+def test_auto_failed_core_criterion_zeros_both_scores(verifier: tuple[Path, Path]) -> None:
+    tests, logs = verifier
+    path = tests / "inputs/banding.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"core": ["a"]}))
+    score.write_reward(tests=tests, logs=logs)
+    result = json.loads((logs / "reward.json").read_text())
+    assert result["criteria_met"] == 2
     assert result["critical_missed"] == 1
+    assert result["reward"] == result["rubric_score"] == result["weighted_rubric_score"] == 0
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"core": None},
+        {"core": "b"},
+        {"core": []},
+        {"core": ["b", "b"]},
+        {"core": ["b", "unknown"]},
+        {"core": [["b"]]},
+        {"shares": None},
+        {"shares": {"b": 0.5, "c": 0.5}},
+        {"shares": {"a": 0.2, "b": 0.8, "c": 0.2}},
+        {"shares": {"a": -0.1, "b": 0.8, "c": 0.3}},
+        {"shares": {"a": 0, "b": True, "c": 0}},
+        {"shares": {"a": 0.2, "b": float("nan"), "c": 0.3}},
+    ],
+)
+def test_invalid_banding_is_ungraded(verifier: tuple[Path, Path], invalid: dict[str, object]) -> None:
+    tests, logs = verifier
+    path = tests / "inputs/banding.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | invalid))
+    with pytest.raises(ValueError, match="banding.json"):
+        score.write_reward(tests=tests, logs=logs)
+    assert not (logs / "reward.json").exists()
+
+
+@pytest.mark.parametrize("contents", [None, "{", "[]", "{}"])
+def test_missing_or_unreadable_banding_is_ungraded(verifier: tuple[Path, Path], contents: str | None) -> None:
+    tests, logs = verifier
+    path = tests / "inputs/banding.json"
+    if contents is None:
+        path.unlink()
+    else:
+        path.write_text(contents)
+    with pytest.raises(FileNotFoundError if contents is None else ValueError):
+        score.write_reward(tests=tests, logs=logs)
+    assert not (logs / "reward.json").exists()
+    assert json.loads((logs / "upstream-reward.json").read_text()) == {"reward": 0.75}
 
 
 @pytest.mark.parametrize("fault", ["duplicate", "missing", "error", "unknown"])

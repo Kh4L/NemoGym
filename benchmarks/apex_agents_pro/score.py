@@ -8,9 +8,9 @@ This file also runs in the task's separate verifier image. Keep it self-containe
 
 import argparse
 import json
+import math
 import random
 import statistics
-import tomllib
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
@@ -25,20 +25,33 @@ def rubric_score(criteria: Mapping[str, float], *, critical: Collection[str]) ->
     return 0.0 if any(not criteria[name] for name in critical) else statistics.fmean(criteria.values())
 
 
-def _critical_criteria(tests: Path, names: Collection[str]) -> set[str]:
-    # The release's banding.core serves a different metric. Only an explicit severity marks a
-    # criterion as critical. The database checks are Python files without severity annotations.
-    critical = set()
-    for name in names:
-        path = tests / "rubric" / f"{name}.toml"
-        if path.with_suffix(".py").is_file():
-            continue
-        (criterion,) = tomllib.loads(path.read_text())["criterion"]
-        if criterion["name"] != name or criterion["type"] != "binary":
-            raise ValueError(f"Unexpected rubric entry in {path}")
-        if criterion.get("annotations", {}).get("studio_severity_level") == "Critical":
-            critical.add(name)
+def _critical_criteria(banding: Mapping[str, object], names: Collection[str]) -> set[str]:
+    # Core IDs cover both RewardKit criteria and Python database checks without TOML annotations.
+    core = banding.get("core")
+    if not isinstance(core, list) or not 1 <= len(core) <= 3 or not all(isinstance(name, str) for name in core):
+        raise ValueError("Expected one to three criterion IDs in banding.json core")
+    critical = set(core)
+    if len(critical) != len(core):
+        raise ValueError("Duplicate criterion IDs in banding.json core")
+    if unknown := critical.difference(names):
+        raise ValueError(f"Unknown criterion IDs in banding.json core: {sorted(unknown)}")
     return critical
+
+
+def _banding(tests: Path, names: Collection[str]) -> tuple[set[str], dict[str, float]]:
+    path = tests / "inputs/banding.json"
+    banding = json.loads(path.read_text())
+    if not isinstance(banding, dict):
+        raise ValueError(f"Expected a JSON object in {path}")
+    critical = _critical_criteria(banding, names)
+    shares = banding.get("shares")
+    if not isinstance(shares, dict) or shares.keys() != set(names):
+        raise ValueError("Expected one share per criterion in banding.json")
+    if any(type(w) not in (int, float) or not 0 <= w <= 1 for w in shares.values()) or not math.isclose(
+        math.fsum(shares.values()), 1.0
+    ):
+        raise ValueError("Expected nonnegative numeric shares summing to one in banding.json")
+    return critical, shares
 
 
 def _verdicts(logs: Path, names: Collection[str]) -> dict[str, float]:
@@ -63,16 +76,18 @@ def write_reward(*, tests: Path, logs: Path) -> None:
     output = logs / "reward.json"
     upstream = json.loads(output.replace(logs / "upstream-reward.json").read_text())
     names = json.loads((tests / "inputs/criteria.json").read_text())["criteria"].keys()
-    critical = _critical_criteria(tests, names)
+    critical, shares = _banding(tests, names)
     values = _verdicts(logs, names)
     score = rubric_score(values, critical=critical)
+    missed = sum(not values[name] for name in critical)
     metrics = {
         "reward": score,
         "rubric_score": score,
+        "weighted_rubric_score": 0.0 if missed else math.fsum(shares[name] for name in values if values[name]),
         "upstream_reward": upstream["reward"],
         "criteria_met": sum(values.values()),
         "criteria_total": len(values),
-        "critical_missed": sum(not values[name] for name in critical),
+        "critical_missed": missed,
     }
     pending = logs / "reward.tmp"
     pending.write_text(json.dumps(metrics, allow_nan=False))
